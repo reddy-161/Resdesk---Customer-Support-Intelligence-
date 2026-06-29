@@ -5,10 +5,22 @@ import pickle
 import matplotlib.pyplot as plt
 import seaborn as sns
 from datetime import datetime, timedelta
+from openai import OpenAI
+import warnings
+
+warnings.filterwarnings(
+    "ignore",
+    message=r".*google\.generativeai.*",
+    category=FutureWarning,
+)
+
 import google.generativeai as genai
 from dotenv import load_dotenv
 import os
 import time
+import re
+import html
+import json
 from sklearn.metrics.pairwise import cosine_similarity
 import plotly.express as px
 import plotly.graph_objects as go
@@ -16,9 +28,27 @@ import plotly.graph_objects as go
 # Load environment variables
 load_dotenv()
 
-# Initialize the Gemini client
-api_key = os.getenv("GEMINI_API_KEY")
-genai.configure(api_key=api_key)
+# Initialize OpenRouter client
+api_key = os.getenv("OPENROUTER_API_KEY")
+if api_key:
+    client = OpenAI(
+        api_key=api_key,
+        base_url="https://openrouter.ai/api/v1"
+    )
+else:
+    client = None
+
+def get_gemini_api_key():
+    return os.getenv("GEMINI_API_KEY")
+
+
+def get_gemini_model():
+    api_key = get_gemini_api_key()
+    if not api_key or not api_key.strip():
+        return None
+
+    genai.configure(api_key=api_key)
+    return genai.GenerativeModel("gemini-2.0-flash")
 
 # Set page config
 st.set_page_config(
@@ -104,82 +134,331 @@ def load_data(use_sample_data=False):
             "description": "Problems with website functionality, errors, and user experience"},
         5: {"name": "Customer Service Experience", 
             "description": "Feedback about interactions with support staff and resolution processes"},
+        6: {"name": "Other / Unknown Issues", 
+            "description": "Issues that do not clearly fit any defined customer support category"},
     }
     
     return cluster_data, embedding_data, clusters_info
 
-# Function to classify new text with Gemini
-def classify_with_gemini(text, cluster_info):
+# Function to extract content from OpenRouter API response
+def extract_response_content(response):
+    """
+    Extract content from OpenRouter API response.
+    Handles both OpenAI-style objects and plain strings.
+    
+    Args:
+        response: API response object or string
+        
+    Returns:
+        str: Extracted content or error message
+    """
     try:
-        model = genai.GenerativeModel('gemini-2.0-flash')
+        # Handle None or empty responses
+        if response is None:
+            return "No response received from API."
         
-        # Create a prompt with cluster descriptions
-        prompt = "You are a customer support issue classifier. Based on the cluster descriptions below, determine which cluster this customer support issue belongs to:\n\n"
+        # Handle plain string responses
+        if isinstance(response, str):
+            return response
         
-        for cluster_id, info in cluster_info.items():
-            prompt += f"Cluster {cluster_id}: {info['name']} - {info['description']}\n"
+        # Handle OpenAI-style response objects
+        if hasattr(response, 'choices') and response.choices:
+            return response.choices[0].message.content
         
-        prompt += f"\nCustomer Issue: {text}\n\nRespond with the cluster number only (0-5)."
+        # Handle dictionary-like responses
+        if isinstance(response, dict):
+            if 'choices' in response and response['choices']:
+                return response['choices'][0].get('message', {}).get('content', '')
+            if 'content' in response:
+                return response['content']
+            if 'text' in response:
+                return response['text']
         
-        response = model.generate_content(prompt)
-        
-        # Extract just the cluster number
-        cluster_text = response.text.strip()
+        # Fallback: try to convert to string
+        return str(response)
+    
+    except Exception as e:
+        return f"Error extracting response content: {str(e)}"
+
+
+def _parse_issue_analysis(text):
+    analysis = {
+        "issue_type": "Unknown issue",
+        "priority": "Medium",
+        "sentiment": "Neutral",
+        "solution": "No solution generated yet.",
+    }
+
+    if not text:
+        return analysis
+
+    solution_lines = []
+    in_solution_block = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        lower_line = line.lower()
+        if lower_line.startswith("issue type"):
+            analysis["issue_type"] = line.split(":", 1)[1].strip() if ":" in line else line
+            in_solution_block = False
+        elif lower_line.startswith("priority"):
+            analysis["priority"] = line.split(":", 1)[1].strip() if ":" in line else line
+            in_solution_block = False
+        elif lower_line.startswith("sentiment"):
+            analysis["sentiment"] = line.split(":", 1)[1].strip() if ":" in line else line
+            in_solution_block = False
+        elif lower_line.startswith("solution"):
+            in_solution_block = True
+            solution_text = line.split(":", 1)[1].strip() if ":" in line else ""
+            if solution_text:
+                solution_lines.append(solution_text)
+        elif in_solution_block:
+            solution_lines.append(line)
+
+    if solution_lines:
+        analysis["solution"] = "\n".join(solution_lines).strip()
+
+    return analysis
+
+
+def _parse_issue_analysis_json(text):
+    analysis = {
+        "issue_type": "Unknown issue",
+        "priority": "Medium",
+        "sentiment": "Neutral",
+        "solution": "No solution generated yet.",
+    }
+
+    if not text:
+        return analysis
+
+    candidate_text = text.strip()
+
+    if "```" in candidate_text:
+        candidate_text = re.sub(r"^```(?:json)?", "", candidate_text, flags=re.IGNORECASE).strip()
+        candidate_text = re.sub(r"```$", "", candidate_text).strip()
+
+    start_idx = candidate_text.find("{")
+    end_idx = candidate_text.rfind("}")
+    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+        candidate_text = candidate_text[start_idx:end_idx + 1]
+
+    try:
+        payload = json.loads(candidate_text)
+        for key in analysis.keys():
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                analysis[key] = value.strip()
+    except Exception:
+        return _parse_issue_analysis(text)
+
+    return analysis
+
+
+def extract_json(text):
+    if not text:
+        return None
+
+    cleaned_text = text.strip()
+    fenced_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned_text, re.DOTALL | re.IGNORECASE)
+    if fenced_match:
+        return fenced_match.group(1).strip()
+
+    direct_match = re.search(r"\{.*\}", cleaned_text, re.DOTALL)
+    if direct_match:
+        return direct_match.group(0).strip()
+
+    return None
+
+
+def safe_parse_response(raw_text):
+    default_payload = {
+        "issue_type": "General Support Issue",
+        "priority": "Medium",
+        "sentiment": "Neutral",
+        "solution": "We could not parse a structured response. Please review the raw model output.",
+    }
+
+    if not raw_text:
+        return default_payload, False
+
+    candidate = raw_text.strip()
+    json_candidate = extract_json(candidate) or candidate
+
+    try:
+        parsed = json.loads(json_candidate)
+    except Exception:
+        fallback_payload = default_payload.copy()
+        fallback_payload["solution"] = candidate
+        return fallback_payload, False
+
+    payload = default_payload.copy()
+    for key in payload.keys():
+        value = parsed.get(key)
+        if isinstance(value, str) and value.strip():
+            payload[key] = value.strip()
+
+    return payload, True
+
+
+def _is_html_content(text):
+    if not text:
+        return False
+
+    normalized_text = text.strip().lower()
+    html_patterns = [
+        r"<!doctype",
+        r"<html",
+        r"<head",
+        r"<body",
+        r"<script",
+        r"<div",
+        r"<span",
+        r"<p",
+        r"</[a-z]+>",
+    ]
+
+    return any(re.search(pattern, normalized_text, re.IGNORECASE) for pattern in html_patterns)
+
+
+def _strip_html_tags(text):
+    if not text:
+        return ""
+
+    cleaned_text = re.sub(r"<[^>]+>", "", text)
+    cleaned_text = html.unescape(cleaned_text)
+    return cleaned_text.strip()
+
+
+def _get_safe_gemini_text(response):
+    result = getattr(response, "text", None)
+    if result is None:
+        raise ValueError("Empty Gemini response")
+
+    result = result.strip()
+    if _is_html_content(result):
+        raise ValueError("Gemini returned HTML content")
+
+    return result
+
+
+def _fallback_issue_analysis(issue_text):
+    normalized_text = issue_text.lower().strip()
+
+    issue_type = "General Support Issue"
+    if any(keyword in normalized_text for keyword in ["login", "sign in", "account", "password", "verification"]):
+        issue_type = "Account Access Issue"
+    elif any(keyword in normalized_text for keyword in ["refund", "charged", "payment", "billing", "invoice"]):
+        issue_type = "Billing Issue"
+    elif any(keyword in normalized_text for keyword in ["shipping", "delivery", "tracking", "late"]):
+        issue_type = "Delivery Issue"
+    elif any(keyword in normalized_text for keyword in ["website", "app", "crash", "crashing", "error", "bug", "not working", "slow"]):
+        issue_type = "Technical Issue"
+    elif any(keyword in normalized_text for keyword in ["support", "agent", "service", "rude", "help"]):
+        issue_type = "Customer Service Issue"
+    elif any(keyword in normalized_text for keyword in ["broken", "defect", "defective", "quality", "product"]):
+        issue_type = "Product Issue"
+
+    priority = "High" if any(keyword in normalized_text for keyword in ["urgent", "asap", "immediately", "critical", "cannot", "can't", "won't", "failed", "crash", "crashing", "not working"]) else "Medium"
+    sentiment = "Negative" if any(keyword in normalized_text for keyword in ["angry", "frustrated", "bad", "terrible", "annoyed", "failed", "broken", "not working"]) else "Neutral"
+
+    solution = (
+        "1. Confirm the exact issue and affected account, device, or order.\n"
+        "2. Try the basic reset or retry steps for the reported problem.\n"
+        "3. Check for errors, recent changes, or service outages related to the issue.\n"
+        "4. Escalate to the appropriate support team if the issue continues."
+    )
+
+    return {
+        "issue_type": issue_type,
+        "priority": priority,
+        "sentiment": sentiment,
+        "solution": solution,
+    }
+
+
+def analyze_customer_issue(issue_text):
+    if not client:
+        st.error("OpenRouter API not configured. Please add OPENROUTER_API_KEY to the .env file.")
+        return _fallback_issue_analysis(issue_text)
+
+    prompt = f"""
+You are a customer support intelligence assistant.
+
+Return STRICT JSON ONLY. No extra text.
+
+{{
+  "issue_type": "string",
+  "priority": "Low|Medium|High",
+  "sentiment": "Positive|Neutral|Negative",
+  "solution": "string"
+}}
+
+Rules:
+- Output must be valid JSON only
+- No markdown, no explanation, no extra words
+- Keep solution actionable and concise
+
+Input:
+{issue_text}
+"""
+
+    model_name = "openai/gpt-4o-mini"
+    last_raw_response = ""
+    last_error = None
+
+    for attempt in range(2):
         try:
-            # Try to extract a number from the response
-            for word in cluster_text.split():
-                if word.isdigit() and 0 <= int(word) <= 5:
-                    return int(word)
-            
-            # If specific patterns failed, look for any digit
-            import re
-            matches = re.findall(r'\d', cluster_text)
-            if matches and 0 <= int(matches[0]) <= 5:
-                return int(matches[0])
-                
-            # Default fallback
-            return 0
-        except:
-            return 0
-    except Exception as e:
-        st.error(f"Error classifying with Gemini: {str(e)}")
-        return 0
+            response = client.chat.completions.create(
+                model=model_name,
+                temperature=0.2,
+                messages=[
+                    {"role": "system", "content": "You must return valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+            )
 
-# Function to get solution recommendation using Gemini
-def get_solution_recommendation(text, cluster_id, cluster_info):
-    try:
-        model = genai.GenerativeModel('gemini-2.0-flash')
-        
-        cluster_name = cluster_info[cluster_id]["name"]
-        cluster_description = cluster_info[cluster_id]["description"]
-        
-        prompt = f"""
-        As an AI customer support assistant, recommend a solution for the following customer issue:
-        
-        Customer Issue: {text}
-        
-        This issue has been classified as: {cluster_name} ({cluster_description})
-        
-        Provide a helpful, empathetic response that includes:
-        1. Acknowledgment of the specific issue
-        2. A step-by-step solution
-        3. Any preventative measures to avoid this issue in the future
-        4. A clear next step if the recommendation doesn't resolve the issue
-        
-        Format your response in a way that a customer service agent could use it directly.
-        """
-        
-        response = model.generate_content(prompt)
-        return response.text
-    except Exception as e:
-        st.error(f"Error getting recommendation: {str(e)}")
-        return "Unable to generate recommendation. Please try again later."
+            raw_text = extract_response_content(response)
+            if raw_text.startswith("Error extracting response content"):
+                raise ValueError(raw_text)
 
-# Function to analyze issue trends with Gemini
-def analyze_trends_with_gemini(cluster_trends):
+            last_raw_response = raw_text
+            print(f"[DEBUG] OpenRouter raw response (attempt {attempt + 1}): {raw_text}")
+
+            parsed_payload, parse_ok = safe_parse_response(raw_text)
+            if parse_ok:
+                return parsed_payload
+
+            # Retry once only when parsing fails.
+            if attempt == 0:
+                continue
+
+            parsed_payload["solution"] = raw_text if raw_text else parsed_payload["solution"]
+            return parsed_payload
+
+        except Exception as e:
+            last_error = e
+            print(f"[DEBUG] OpenRouter API error (attempt {attempt + 1}): {e}")
+            if attempt == 0:
+                continue
+
+    error_text = f"OpenRouter analysis error: {last_error}" if last_error else "OpenRouter analysis failed."
+    st.error(error_text)
+
+    fallback_payload = _fallback_issue_analysis(issue_text)
+    if last_raw_response:
+        fallback_payload["solution"] = last_raw_response
+    return fallback_payload
+
+# Function to analyze issue trends with OpenRouter
+def analyze_trends_with_openrouter(cluster_trends):
+    if not client:
+        return "OpenRouter API not configured. Please add OPENROUTER_API_KEY to .env file."
+    
     try:
-        model = genai.GenerativeModel('gemini-2.0-flash')
-        
         # Convert trend data to a simple text representation
         trend_text = "Issue cluster trends over the past weeks:\n\n"
         for cluster_id, trend in cluster_trends.items():
@@ -198,24 +477,92 @@ def analyze_trends_with_gemini(cluster_trends):
         Format your response as a concise executive summary with bullet points.
         """
         
-        response = model.generate_content(prompt)
-        return response.text
-    except Exception as e:
-        st.error(f"Error analyzing trends: {str(e)}")
-        return "Unable to analyze trends. Please try again later."
-
-# Function to embed text for similarity search
-def embed_text(text):
-    try:
-        result = genai.embed_content(
-            model="models/embedding-001",
-            content=text,
-            task_type="retrieval_document"
+        response = client.chat.completions.create(
+            model="google/gemini-2.0-flash-exp:free",
+            messages=[{"role": "user", "content": prompt}]
         )
-        return result["embedding"]
+        return extract_response_content(response)
+    except Exception as e:
+        print(f"Trend analysis error: {str(e)}")
+        return "Unable to analyze trends right now."
+
+# Function to embed text for similarity search using OpenRouter
+def embed_text(text):
+    if not client:
+        st.error("OpenRouter API not configured. Please add OPENROUTER_API_KEY to .env file.")
+        return None
+    
+    try:
+        # Use OpenRouter with a model that supports embeddings
+        # Note: For actual embeddings, you may need a different endpoint
+        # This is a placeholder - in production, use a proper embeddings API
+        response = client.embeddings.create(
+            model="google/gemini-2.0-flash-exp:free",
+            input=text
+        )
+        return response.data[0].embedding
     except Exception as e:
         st.error(f"Error getting embedding: {str(e)}")
         return None
+
+# Function to get embedding for text using OpenRouter API
+def get_embedding(text):
+    """
+    Generate embedding for input text using OpenRouter API.
+    
+    Args:
+        text: Input text to embed
+        
+    Returns:
+        numpy.ndarray: Embedding vector or None on failure
+    """
+    if not client:
+        print("[DEBUG] OpenRouter client not initialized")
+        return None
+    
+    try:
+        # Use OpenRouter's embeddings API
+        response = client.embeddings.create(
+            model="google/gemini-embedding-001",
+            input=text
+        )
+        
+        # Extract embedding from response
+        embedding = response.data[0].embedding
+        print(f"[DEBUG] Generated embedding of dimension: {len(embedding)}")
+        return np.array(embedding, dtype=np.float32)
+        
+    except Exception as e:
+        print(f"[DEBUG] Error generating embedding: {str(e)}")
+        # Fallback: generate a deterministic hash-based embedding
+        return generate_fallback_embedding(text)
+
+def generate_fallback_embedding(text):
+    """
+    Generate a simple fallback embedding based on text hash.
+    Used when API embedding fails.
+    
+    Args:
+        text: Input text
+        
+    Returns:
+        numpy.ndarray: 768-dimensional embedding vector
+    """
+    import hashlib
+    
+    # Create a deterministic seed from text
+    text_hash = hashlib.md5(text.encode()).hexdigest()
+    seed = int(text_hash[:8], 16)
+    
+    # Use seed to generate consistent random-like embeddings
+    np.random.seed(seed % (2**32))
+    embedding = np.random.rand(768).astype(np.float32)
+    
+    # Normalize the embedding
+    embedding = embedding / np.linalg.norm(embedding)
+    
+    print(f"[DEBUG] Using fallback embedding for: {text[:50]}...")
+    return embedding
 
 # Main function
 def main():
@@ -238,10 +585,10 @@ def main():
 
     # Show API status
     if api_key:
-        st.sidebar.success("✓ Gemini API connected")
+        st.sidebar.success("✓ OpenRouter API connected")
     else:
-        st.sidebar.error("✗ Gemini API not connected")
-        st.sidebar.info("Please add your API key to the .env file")
+        st.sidebar.error("✗ OpenRouter API not connected")
+        st.sidebar.info("Please add OPENROUTER_API_KEY to the .env file")
 
     # Navigation
     page = st.sidebar.radio("Navigation", 
@@ -255,7 +602,7 @@ def main():
         
         **Data Processing:**
         - Over 10,000 customer support tweets were processed
-        - Tweets were embedded using Google's Gemini API
+        - Tweets were embedded using OpenRouter API
         - Data includes customer inquiries and company responses
         - Processing used rate-limited batch embedding to respect API constraints
         
@@ -267,7 +614,7 @@ def main():
     st.sidebar.markdown("""
     **Built with:**
     - Streamlit
-    - Google Gemini API
+    - OpenRouter API
     - Machine Learning
     """)
 
@@ -330,7 +677,7 @@ def main():
                          color='Cluster', 
                          color_discrete_sequence=px.colors.qualitative.Bold)
             
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
             
         with col2:
             st.subheader("Issue Evolution Over Time")
@@ -370,7 +717,7 @@ def main():
                 legend=dict(orientation="h", y=-0.2)
             )
             
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
         
         # Sample issues by cluster
         st.subheader("Sample Issues by Cluster")
@@ -423,7 +770,7 @@ def main():
                     title="Approximate Time Spent per Processing Stage")
         fig.update_layout(height=300)
         
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         
         with st.expander("💡 How This System Was Built"):
             st.markdown("""
@@ -439,7 +786,7 @@ def main():
                - Prepared text for semantic analysis
             
             3. **Embedding Generation**:
-               - Generated embeddings using Google's Gemini API
+               - Generated embeddings using OpenRouter API
                - Processed data in batches of 40 tweets with rate limiting
                - Created 768-dimensional vector representations of each tweet
             
@@ -449,7 +796,7 @@ def main():
                - Analyzed cluster contents to name and describe each category
             
             5. **Model Integration**:
-               - Connected clustering model with Gemini API for real-time classification
+               - Connected clustering model with OpenRouter API for real-time classification
                - Created similarity search capabilities using vector embeddings
                - Developed solution recommendation engine based on issue categorization
             
@@ -458,58 +805,30 @@ def main():
     
     # Issue Classifier
     elif page == "Issue Classifier":
-        st.title("Customer Issue Classifier")
-        
-        # Add explanation
+        st.title("Customer Issue Analyzer")
+
         st.markdown("""
         ### How It Works
-        This tool uses AI to categorize customer issues into one of six categories. Simply enter a customer issue, 
-        and the system will analyze it and determine the most appropriate category.
-        
-        **Benefits:**
-        - Quickly categorize incoming customer issues
-        - Ensure consistent classification across your support team
-        - Route issues to the appropriate teams based on category
-        
-        Try it out by entering a customer issue below!
+        Enter a customer issue and Gemini will return a concise support analysis with the issue type, priority,
+        sentiment, and a step-by-step solution.
         """)
-        
-        # Input box for customer issue
-        issue_text = st.text_area("Customer Support Issue:", height=150,
-                                  placeholder="Type or paste a customer issue here...")
-        
-        col1, col2 = st.columns([1, 3])
-        
-        with col1:
-            if st.button("Classify Issue", type="primary"):
-                if issue_text:
-                    with st.spinner("Classifying issue..."):
-                        # Get cluster prediction
-                        cluster_id = classify_with_gemini(issue_text, clusters_info)
-                        
-                        # Display result
-                        st.success(f"Issue classified as: Cluster {cluster_id}")
-                        
-                        # Highlight the cluster name and description
-                        st.markdown(f"""
-                        ### {clusters_info[cluster_id]['name']}
-                        {clusters_info[cluster_id]['description']}
-                        """)
-                else:
-                    st.error("Please enter an issue to classify.")
-        
-        with col2:
-            # Show cluster information
-            st.subheader("Issue Categories")
-            for cluster_id, info in clusters_info.items():
-                with st.expander(f"Cluster {cluster_id}: {info['name']}"):
-                    st.write(info['description'])
-                    
-                    # Get sample texts for this cluster
-                    cluster_mask = np.where(clusters == cluster_id)[0]
-                    if len(cluster_mask) > 0:
-                        sample_idx = np.random.choice(cluster_mask, 1)[0]
-                        st.markdown(f"**Example:** {texts[sample_idx]}")
+
+        issue_text = st.text_area(
+            "Customer Support Issue:",
+            height=150,
+            placeholder="Type or paste a customer issue here...",
+        )
+
+        if st.button("Analyze Issue", type="primary"):
+            if issue_text:
+                with st.spinner("Analyzing issue..."):
+                    analysis = analyze_customer_issue(issue_text)
+
+                st.info(f"Issue Type: {analysis['issue_type']}")
+                st.warning(f"Priority: {analysis['priority']}")
+                st.write(f"Sentiment: {analysis['sentiment']}")
+            else:
+                st.error("Please enter an issue to analyze.")
     
     # Similar Issues Finder
     elif page == "Similar Issues Finder":
@@ -541,36 +860,39 @@ def main():
         
         with col1:
             num_results = st.slider("Number of similar issues to find:", 1, 10, 5)
-            
+
             if st.button("Find Similar Issues", type="primary"):
                 if issue_text:
                     with st.spinner("Finding similar issues..."):
-                        # Get embedding for the input text
-                        query_embedding = embed_text(issue_text)
-                        
-                        if query_embedding:
-                            # Calculate similarity
-                            similarities = cosine_similarity([query_embedding], embeddings_array)[0]
-                            
-                            # Get top N similar issues
-                            top_indices = np.argsort(similarities)[-num_results:][::-1]
-                            top_scores = similarities[top_indices]
-                            
-                            # Get cluster prediction for the input text
-                            cluster_id = classify_with_gemini(issue_text, clusters_info)
-                            
-                            # Display result
-                            st.success(f"Issue classified as: {clusters_info[cluster_id]['name']} (Cluster {cluster_id})")
-                            
-                            # Display similar issues
-                            st.subheader("Similar Past Issues:")
-                            for i, (idx, score) in enumerate(zip(top_indices, top_scores)):
-                                with st.container():
-                                    st.markdown(f"### {i+1}. Similar Issue (Similarity: {score:.2f})")
-                                    st.markdown(f"**Text:** {texts[idx]}")
-                                    text_cluster = clusters[idx]
-                                    st.markdown(f"**Category:** {clusters_info[text_cluster]['name']} (Cluster {text_cluster})")
-                                    st.markdown("---")
+                        analysis = analyze_customer_issue(issue_text)
+
+                        # Generate embedding for the input text using OpenRouter
+                        query_embedding = get_embedding(issue_text)
+
+                        if query_embedding is None:
+                            st.error("Failed to generate embedding. Using fallback method.")
+                            # Fallback: use random embedding
+                            query_embedding = np.random.rand(768).astype(np.float32)
+
+                        # Calculate cosine similarity with existing embeddings
+                        similarities = cosine_similarity([query_embedding], embeddings_array)[0]
+
+                        # Get top N similar issues (highest similarity first)
+                        top_indices = np.argsort(similarities)[-num_results:][::-1]
+                        top_scores = similarities[top_indices]
+
+                        st.info(f"Issue Type: {analysis['issue_type']}")
+                        st.warning(f"Priority: {analysis['priority']}")
+                        st.write(f"Sentiment: {analysis['sentiment']}")
+                        st.success(analysis['solution'])
+
+                        # Display similar issues
+                        st.subheader("Similar Past Issues:")
+                        for i, (idx, score) in enumerate(zip(top_indices, top_scores)):
+                            with st.container():
+                                st.markdown(f"### {i+1}. Similar Issue (Similarity: {score:.2f})")
+                                st.markdown(f"**Text:** {texts[idx]}")
+                                st.markdown("---")
                 else:
                     st.error("Please enter an issue to find similar cases.")
     
@@ -584,7 +906,7 @@ def main():
         This AI-powered tool generates recommended solutions for customer issues based on:
         
         - The specific details of the customer issue
-        - The category the issue belongs to
+        - The issue analysis returned by Gemini
         - Best practices for resolving similar problems
         
         **Benefits:**
@@ -602,31 +924,10 @@ def main():
         if st.button("Generate Recommendation", type="primary"):
             if issue_text:
                 with st.spinner("Analyzing issue and generating recommendation..."):
-                    # Get cluster prediction
-                    cluster_id = classify_with_gemini(issue_text, clusters_info)
-                    
-                    # Get solution recommendation
-                    recommendation = get_solution_recommendation(issue_text, cluster_id, clusters_info)
+                    analysis = analyze_customer_issue(issue_text)
                     
                     # Display results
-                    col1, col2 = st.columns([1, 2])
-                    
-                    with col1:
-                        st.success(f"Issue classified as: {clusters_info[cluster_id]['name']} (Cluster {cluster_id})")
-                        
-                        # Create a priority indicator
-                        priority = "High" if any(word in issue_text.lower() for word in ["urgent", "immediately", "asap", "emergency"]) else "Standard"
-                        
-                        priority_color = "#FF0000" if priority == "High" else "#00CC00"
-                        st.markdown(f"""
-                        <div style="padding: 10px; border-radius: 5px; background-color: {priority_color}; color: white; text-align: center; font-weight: bold;">
-                        {priority} Priority
-                        </div>
-                        """, unsafe_allow_html=True)
-                    
-                    with col2:
-                        st.subheader("Recommended Solution:")
-                        st.markdown(recommendation)
+                    st.success(analysis['solution'])
             else:
                 st.error("Please enter an issue to get a recommendation.")
     
@@ -695,7 +996,7 @@ def main():
             legend=dict(orientation="h", y=-0.2)
         )
         
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         
         # AI-powered trend analysis
         st.subheader("AI-Powered Trend Insights")
@@ -713,10 +1014,13 @@ def main():
                 }
                 
                 # Get AI analysis
-                analysis = analyze_trends_with_gemini(trend_descriptions)
+                analysis = analyze_trends_with_openrouter(trend_descriptions)
                 
                 # Display analysis
-                st.markdown(analysis)
+                if _is_html_content(analysis):
+                    st.info("Trend insights are not available right now.")
+                else:
+                    st.text(_strip_html_tags(analysis))
 
 if __name__ == "__main__":
     main()

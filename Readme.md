@@ -7,7 +7,7 @@ Customer support has always been a challenging yet crucial aspect of any busines
 
 The motivation behind this project is to explore how businesses can provide the best and most efficient customer service at scale. When the number of customers grows, so does the complexity of handling their inquiries and issues. Effective customer service can make or break a company’s reputation and long-term success.
 
-In this project, we analyze customer support interactions by examining tweets from different customers, measuring response times, and evaluating how some of the top companies handle customer service. Our goal is to understand how customer support efficiency impacts business outcomes and identify ways AI can enhance the support experience. 
+In this project, we analyze customer support interactions by examining tweets from different customers, measuring response times, and evaluating how some of the top companies handle customer service. The Streamlit app also uses Gemini-based issue analysis to help summarize customer issues and suggest practical next steps. Our goal is to understand how customer support efficiency impacts business outcomes and identify ways AI can enhance the support experience. 
 
 DataSet
 ```
@@ -130,14 +130,14 @@ Recommendations
 ## Key Features
 
 ### Data Analysis & Insights
-- **Root Cause Analysis:** Identify underlying causes of customer issues through NLP-based semantic clustering.
+- **Issue Analysis:** Summarize customer problems into issue type, priority, sentiment, and solution guidance.
 - **Trend Tracking:** Monitor how problem patterns evolve over time.
-- **Solution Recommendation:** Suggest solutions based on historical resolution data.
-- **Issue Clustering:** Group semantically similar customer problems using AI-driven embeddings.
+- **Solution Recommendation:** Generate step-by-step guidance for support issues.
+- **Similar Issues Search:** Find semantically related customer problems using vector embeddings.
 
 ### Technical Implementation
 - **Batch Embedding Generation:** Process large datasets efficiently with rate limiter protection.
-- **Gemini AI Integration:** Enhanced analysis and recommendations using Google’s Gemini API.
+- **Gemini AI Integration:** Enhanced issue analysis and recommendations using Google’s Gemini API.
 - **NLP-Based Clustering:** Group customer support tickets using advanced semantic analysis.
 - **Interactive Streamlit UI:** User-friendly interface for exploring and utilizing insights.
 ![word Cloud](https://github.com/abh2050/Customer_support_intelligence/blob/main/charts/Work_cloud.png)
@@ -154,13 +154,13 @@ This project utilizes the **Kaggle Customer Support Dataset**, containing over 3
    - Semantic clustering of support issues
 
 2. **Analysis Engine:**
-   - Topic identification across customer issues
+   - Gemini-powered issue understanding and response generation
    - Time-series analysis of issue patterns
    - Escalation prediction modeling
 
 3. **User Interface:**
    - Interactive dashboard for issue overview
-   - Issue classifier for new support tickets
+   - Issue analyzer for new support tickets
    - Solution recommender for support agents
    - Trend analysis with AI-powered insights
 
@@ -168,7 +168,8 @@ This project utilizes the **Kaggle Customer Support Dataset**, containing over 3
 
 ### Prerequisites
 - Python 3.9+
-- Gemini API key
+- Gemini API key (`GEMINI_API_KEY`)
+- OpenRouter API key (`OPENROUTER_API_KEY`) for the similarity/trend features
 
 ### Installation
 
@@ -188,6 +189,11 @@ This project utilizes the **Kaggle Customer Support Dataset**, containing over 3
    echo "GEMINI_API_KEY=your_api_key_here" > .env
    ```
 
+   If you use the similarity or trend features, also add:
+   ```sh
+   echo "OPENROUTER_API_KEY=your_openrouter_key_here" >> .env
+   ```
+
 4. Run the Streamlit app:
    ```sh
    streamlit run app.py
@@ -198,14 +204,14 @@ This project utilizes the **Kaggle Customer Support Dataset**, containing over 3
 ### Dashboard
 - View the overall distribution of customer issues and track trends over time.
 
-### Issue Classifier
-- Enter a new customer issue to classify it into the appropriate category.
+### Issue Analyzer
+- Enter a customer issue to see the issue type, priority, sentiment, and support guidance.
 
 ### Similar Issues Finder
 - Find semantically similar past issues to reference previous resolutions.
 
 ### Solution Recommender
-- Get AI-powered solution recommendations for specific customer problems.
+- Get only the recommended solution steps for specific customer problems.
 
 ### Trend Analysis
 - Analyze how customer issues evolve over time with AI-generated insights.
@@ -228,7 +234,7 @@ Customer issues are clustered using:
 ## Future Enhancements
 - Integration with ticketing systems for real-time analysis.
 - Sentiment analysis for customer satisfaction tracking.
-- Automated escalation routing based on issue classification.
+- Automated escalation routing based on issue analysis.
 - Multi-language support for global customer bases.
 
 ## Architecture Diagram
